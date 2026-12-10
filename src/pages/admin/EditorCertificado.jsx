@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlignCenter, AlignLeft, AlignRight, FileText, Trash2 } from 'lucide-react';
 import clsx from 'clsx';
 import { API_URL, apiFetch } from '../../api/client';
@@ -12,12 +12,21 @@ import { Button } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
 import { Select } from '../../components/ui/Select';
 import { Alert } from '../../components/ui/Alert';
+import { Badge } from '../../components/ui/Badge';
+import { Spinner } from '../../components/ui/Spinner';
 import { PageLoader } from '../../components/ui/PageLoader';
 
 const TIPOS = [
   { valor: 'asistencia', label: 'Certificado de Asistencia' },
   { valor: 'participacion', label: 'Certificado de Participación' },
+  { valor: 'personalizado', label: 'Certificados personalizados' },
 ];
+
+const PERSONALIZADO = 'personalizado';
+
+// Límites del nombre de una plantilla personalizada (el backend recorta y valida igual).
+const NOMBRE_MIN = 3;
+const NOMBRE_MAX = 80;
 
 // Mismas variables que valida el backend (VARIABLES_POR_TIPO).
 const VARIABLES_POR_TIPO = {
@@ -32,6 +41,7 @@ const VARIABLES_POR_TIPO = {
     'fecha',
     'codigo_verificacion',
   ],
+  personalizado: ['nombre', 'nombreCongreso', 'fecha', 'codigo_verificacion'],
 };
 
 const ETIQUETA_VARIABLE = {
@@ -46,6 +56,15 @@ const ETIQUETA_VARIABLE = {
   codigo_verificacion: 'Código de verificación',
 };
 
+// Etiquetas que cambian según el tipo (en una personalizada, "nombre" es el destinatario).
+const ETIQUETA_VARIABLE_POR_TIPO = {
+  personalizado: { nombre: 'Nombre del destinatario' },
+};
+
+function etiquetaVariable(tipo, variable) {
+  return ETIQUETA_VARIABLE_POR_TIPO[tipo]?.[variable] ?? ETIQUETA_VARIABLE[variable] ?? variable;
+}
+
 // Código falso que usa /generar-prueba (CODIGO_VERIFICACION_PRUEBA en el backend). El servidor lo
 // impone siempre, así que el visor usa el mismo para mostrar exactamente lo que saldrá en el PDF.
 const CODIGO_VERIFICACION_PRUEBA = '0123456789abcdef0123';
@@ -58,6 +77,11 @@ const EJEMPLOS = {
   tipo_trabajo: 'Ponencia',
   tipo_trabajo_con_articulo: 'la Ponencia',
   codigo_verificacion: CODIGO_VERIFICACION_PRUEBA,
+};
+
+// Ejemplos que cambian según el tipo.
+const EJEMPLOS_POR_TIPO = {
+  personalizado: { nombre: 'Nombre Apellido de Prueba' },
 };
 
 // Ayuda de las variables que necesitan explicación (selector "Variable a agregar" y panel del campo).
@@ -482,12 +506,45 @@ function valoresDelTipo(tipo, valores) {
 }
 
 function valoresEjemplo(tipo, nombreCongreso) {
-  return valoresDelTipo(tipo, { ...EJEMPLOS, nombreCongreso: nombreCongreso ?? '', fecha: fechaDeHoy() });
+  return valoresDelTipo(tipo, {
+    ...EJEMPLOS,
+    ...EJEMPLOS_POR_TIPO[tipo],
+    nombreCongreso: nombreCongreso ?? '',
+    fecha: fechaDeHoy(),
+  });
 }
 
-// Lo guardado/cargado se compara serializado para saber si hay cambios pendientes.
-function serializarPlantilla(svgTexto, viewBox, campos, qr) {
-  return JSON.stringify({ svgTexto, viewBox, campos, qr });
+// Lo guardado/cargado se compara serializado para saber si hay cambios pendientes. nombre y activa
+// solo cambian en las personalizadas; en asistencia/participación quedan siempre en '' y true.
+function serializarPlantilla(svgTexto, viewBox, campos, qr, nombre = '', activa = true) {
+  return JSON.stringify({ svgTexto, viewBox, campos, qr, nombre, activa });
+}
+
+// Constructor ÚNICO del cuerpo de POST/PUT de una plantilla personalizada. Siempre completo: el PUT
+// reemplaza todo. Números como número y activo como booleano real.
+function cuerpoPlantillaPersonalizada({ nombre, svgTexto, viewBox, campos, qr, activa }) {
+  return {
+    nombre: nombre.trim(),
+    svg_contenido: svgTexto,
+    ancho_viewbox: Number(viewBox.ancho),
+    alto_viewbox: Number(viewBox.alto),
+    // Mismo orden que el estado, sin filtrar: campos[i] de un error es campos[i] del editor.
+    campos: campos.map(campoParaGuardar),
+    qr,
+    activo: activa === true,
+  };
+}
+
+function nombreEsValido(nombre) {
+  const largo = nombre.trim().length;
+  return largo >= NOMBRE_MIN && largo <= NOMBRE_MAX;
+}
+
+function mensajeEnUso(err) {
+  const n = err.detalles?.certificados;
+  return typeof n === 'number'
+    ? `Esta plantilla tiene ${n} certificados emitidos y no se puede eliminar. Puedes desactivarla.`
+    : err.message;
 }
 
 function limitar(valor, max) {
@@ -718,6 +775,23 @@ export function EditorCertificado() {
   const [eliminarAbierto, setEliminarAbierto] = useState(false);
   const [eliminando, setEliminando] = useState(false);
   const [errorEliminar, setErrorEliminar] = useState('');
+  // Mensaje de PLANTILLA_EN_USO dentro del modal de eliminar (ofrece desactivar en su lugar).
+  const [enUso, setEnUso] = useState('');
+
+  // Plantillas personalizadas. idPlantillaActual es SIEMPRE número o null (null = nueva sin guardar).
+  const [plantillas, setPlantillas] = useState([]);
+  const [cargandoLista, setCargandoLista] = useState(false);
+  const [errorLista, setErrorLista] = useState('');
+  const [avisoLista, setAvisoLista] = useState('');
+  const [editorAbierto, setEditorAbierto] = useState(false);
+  const [idPlantillaActual, setIdPlantillaActual] = useState(null);
+  const [nombrePlantilla, setNombrePlantilla] = useState('');
+  const [activa, setActiva] = useState(true);
+  const [nombreTocado, setNombreTocado] = useState(false);
+  const [errorNombre, setErrorNombre] = useState('');
+
+  // Acción que espera confirmación por cambios sin guardar (null = sin modal).
+  const [accionPendiente, setAccionPendiente] = useState(null);
 
   // Los mismos valores alimentan el visor y el POST de generar-prueba: así la comparación es justa.
   const [variablesPrueba, setVariablesPrueba] = useState(() => valoresEjemplo('asistencia', congreso?.nombre));
@@ -730,8 +804,16 @@ export function EditorCertificado() {
   // Copia de la URL vigente para poder liberarla al desmontar (el cleanup no ve el state actual).
   const pdfUrlRef = useRef(null);
   const ultimaPeticionPdf = useRef(0);
+  // Contadores que descartan respuestas atrasadas: uno para la carga del diseño (por tipo o por id de
+  // plantilla personalizada) y otro para la lista de personalizadas.
+  const ultimaCarga = useRef(0);
+  const ultimaLista = useRef(0);
 
-  const hayCambios = serializarPlantilla(svgTexto, viewBox, campos, qr) !== snapshot;
+  const esPersonalizado = tipo === PERSONALIZADO;
+  const hayCambios = serializarPlantilla(svgTexto, viewBox, campos, qr, nombrePlantilla, activa) !== snapshot;
+  const nombreValido = nombreEsValido(nombrePlantilla);
+  const plantillaExiste = esPersonalizado ? idPlantillaActual !== null : existe;
+  const bloqueado = guardando || generando;
 
   const renglonesPorCampo = useMemo(
     () => campos.map((campo) => renglonesDeCampo(campo, textoVisible(campo, variablesPrueba))),
@@ -779,45 +861,160 @@ export function EditorCertificado() {
     setViewBox(null);
     setCampos([]);
     setQr(null);
-    setSnapshot(serializarPlantilla('', null, [], null));
+    setNombrePlantilla('');
+    setActiva(true);
+    setNombreTocado(false);
+    setErrorNombre('');
+    setSnapshot(serializarPlantilla('', null, [], null, '', true));
     setSeleccionado(null);
     setColocando(null);
+    // Una variable pendiente de colocar puede no existir en el nuevo tipo (400 VARIABLE_INVALIDA).
+    setVariableAAgregar('');
     cerrarFilaTexto();
     setErrorArchivo('');
     setErrorGuardar('');
     setAvisoCaja(null);
   }
 
-  useEffect(() => {
+  // Datos de prueba y PDF se reinician al cambiar de tipo o de plantilla.
+  function reiniciarPrueba(nuevoTipo) {
+    setVariablesPrueba(valoresEjemplo(nuevoTipo, congreso?.nombre));
+    reemplazarPdfUrl(null);
+    setErrorPdf('');
+  }
+
+  // Carga en el editor un diseño que llegó del servidor (por tipo o personalizada). Normalizado ANTES
+  // del snapshot: una plantilla antigua no debe aparecer con cambios pendientes.
+  function aplicarPlantillaCargada(plantilla, nombre = '', activo = true) {
+    const dimensiones = { ancho: Number(plantilla.ancho_viewbox), alto: Number(plantilla.alto_viewbox) };
+    const camposCargados = Array.isArray(plantilla.campos) ? plantilla.campos.map(normalizarCampo) : [];
+    const qrCargado = normalizarQr(plantilla.qr);
+    setSvgTexto(plantilla.svg_contenido);
+    setViewBox(dimensiones);
+    setCampos(camposCargados);
+    setQr(qrCargado);
+    setNombrePlantilla(nombre);
+    setActiva(activo);
+    setSnapshot(serializarPlantilla(plantilla.svg_contenido, dimensiones, camposCargados, qrCargado, nombre, activo));
+  }
+
+  // Solo usa setters y refs: estable mientras no cambie el congreso.
+  const cargarLista = useCallback(() => {
+    const peticion = ++ultimaLista.current;
+    const esVigente = () => peticion === ultimaLista.current;
+    setCargandoLista(true);
+    setErrorLista('');
+    apiFetch(`/congresos/${idCongreso}/certificacion/plantillas-personalizadas`)
+      .then((lista) => {
+        if (esVigente()) setPlantillas(Array.isArray(lista) ? lista : []);
+      })
+      .catch((err) => {
+        if (esVigente()) setErrorLista(err.message);
+      })
+      .finally(() => {
+        if (esVigente()) setCargandoLista(false);
+      });
+  }, [idCongreso]);
+
+  // Si hay cambios sin guardar, pide confirmación (Modal) antes de ejecutar la acción.
+  function protegerCambios(accion) {
+    if (hayCambios) setAccionPendiente(() => accion);
+    else accion();
+  }
+
+  function abrirPlantilla(id) {
+    const idNumero = Number(id);
+    const peticion = ++ultimaCarga.current;
+    const esVigente = () => peticion === ultimaCarga.current;
+    reiniciarEditor();
+    reiniciarPrueba(PERSONALIZADO);
+    setIdPlantillaActual(idNumero);
+    setEditorAbierto(true);
     setCargando(true);
     setErrorCarga('');
     setExito('');
+    setAvisoLista('');
+    apiFetch(`/congresos/${idCongreso}/certificacion/plantillas-personalizadas/${idNumero}`)
+      .then((plantilla) => {
+        if (!esVigente()) return;
+        aplicarPlantillaCargada(plantilla, plantilla.nombre ?? '', plantilla.activo === true);
+      })
+      .catch((err) => {
+        if (!esVigente()) return;
+        if (err.code === 'PLANTILLA_NOT_FOUND') {
+          setEditorAbierto(false);
+          setIdPlantillaActual(null);
+          setAvisoLista('Esa plantilla ya no existe.');
+          cargarLista();
+        } else {
+          setErrorCarga(err.message);
+        }
+      })
+      .finally(() => {
+        if (esVigente()) setCargando(false);
+      });
+  }
+
+  function nuevaPlantilla() {
+    ++ultimaCarga.current; // descarta una carga de otra plantilla que siga en curso
     reiniciarEditor();
-    setVariableAAgregar('');
+    reiniciarPrueba(PERSONALIZADO);
+    setIdPlantillaActual(null);
+    setEditorAbierto(true);
+    setCargando(false);
+    setErrorCarga('');
+    setExito('');
+    setAvisoLista('');
+  }
+
+  function volverALista() {
+    ++ultimaCarga.current;
+    reiniciarEditor();
+    reiniciarPrueba(PERSONALIZADO);
+    setIdPlantillaActual(null);
+    setEditorAbierto(false);
+    setCargando(false);
+    setErrorCarga('');
+    setExito('');
+  }
+
+  useEffect(() => {
+    const peticion = ++ultimaCarga.current;
+    const esVigente = () => peticion === ultimaCarga.current;
+    setErrorCarga('');
+    setExito('');
+    reiniciarEditor();
+    setIdPlantillaActual(null);
+    setEditorAbierto(false);
+    setAvisoLista('');
+    if (tipo === PERSONALIZADO) {
+      // Las personalizadas empiezan en la lista; el diseño se carga al abrir una.
+      setCargando(false);
+      cargarLista();
+      return;
+    }
+    ++ultimaLista.current; // una lista que llegue tarde ya no corresponde
+    setCargando(true);
     apiFetch(`/congresos/${idCongreso}/certificacion/plantillas/${tipo}`)
       .then((plantilla) => {
+        if (!esVigente()) return;
         setExiste(Boolean(plantilla));
-        if (!plantilla) return;
-        const dimensiones = { ancho: Number(plantilla.ancho_viewbox), alto: Number(plantilla.alto_viewbox) };
-        // Normalizados ANTES del snapshot: una plantilla antigua no debe aparecer con cambios pendientes.
-        const camposCargados = Array.isArray(plantilla.campos) ? plantilla.campos.map(normalizarCampo) : [];
-        const qrCargado = normalizarQr(plantilla.qr);
-        setSvgTexto(plantilla.svg_contenido);
-        setViewBox(dimensiones);
-        setCampos(camposCargados);
-        setQr(qrCargado);
-        setSnapshot(serializarPlantilla(plantilla.svg_contenido, dimensiones, camposCargados, qrCargado));
+        if (plantilla) aplicarPlantillaCargada(plantilla);
       })
-      .catch((err) => setErrorCarga(err.message))
-      .finally(() => setCargando(false));
-  }, [idCongreso, tipo]);
+      .catch((err) => {
+        if (esVigente()) setErrorCarga(err.message);
+      })
+      .finally(() => {
+        if (esVigente()) setCargando(false);
+      });
+  }, [idCongreso, tipo, cargarLista]);
 
   function handleCambiarTipo(nuevoTipo) {
-    setTipo(nuevoTipo);
-    setVariablesPrueba(valoresEjemplo(nuevoTipo, congreso?.nombre));
-    // El PDF del otro tipo ya no corresponde a lo que se está editando.
-    reemplazarPdfUrl(null);
-    setErrorPdf('');
+    protegerCambios(() => {
+      setTipo(nuevoTipo);
+      // Los datos de prueba y el PDF del otro tipo ya no corresponden a lo que se está editando.
+      reiniciarPrueba(nuevoTipo);
+    });
   }
 
   function handleArchivo(e) {
@@ -998,13 +1195,69 @@ export function EditorCertificado() {
   }
 
   // Lanza el error del backend (con el campo culpable ya seleccionado) para que quien llama decida
-  // dónde mostrarlo.
-  async function guardarPlantilla() {
+  // dónde mostrarlo. Devuelve el id_plantilla (número) en las personalizadas: el estado aún no se ha
+  // actualizado cuando quien llama lo necesita (p. ej. el PDF de prueba justo después de un POST).
+  async function guardarPlantilla(cambios = {}) {
     const camposEnviados = campos;
     const qrEnviado = qr;
     const dimensiones = viewBox;
     setGuardando(true);
     setExito('');
+    if (esPersonalizado) {
+      const activaEnviada = (cambios.activa ?? activa) === true;
+      const cuerpo = cuerpoPlantillaPersonalizada({
+        nombre: nombrePlantilla,
+        svgTexto,
+        viewBox: dimensiones,
+        campos: camposEnviados,
+        qr: qrEnviado,
+        activa: activaEnviada,
+      });
+      const idPrevio = idPlantillaActual;
+      const esNueva = idPrevio === null;
+      const base = `/congresos/${idCongreso}/certificacion/plantillas-personalizadas`;
+      try {
+        const plantilla = await apiFetch(esNueva ? base : `${base}/${Number(idPrevio)}`, {
+          method: esNueva ? 'POST' : 'PUT',
+          body: JSON.stringify(cuerpo),
+        });
+        const idGuardado = Number(esNueva ? plantilla?.id_plantilla : idPrevio);
+        const svgGuardado = plantilla?.svg_contenido ?? svgTexto;
+        setIdPlantillaActual(idGuardado);
+        setSvgTexto(svgGuardado);
+        setNombrePlantilla(cuerpo.nombre);
+        setActiva(activaEnviada);
+        setErrorNombre('');
+        setSnapshot(
+          serializarPlantilla(svgGuardado, dimensiones, camposEnviados, qrEnviado, cuerpo.nombre, activaEnviada),
+        );
+        const fila = {
+          ...(plantilla ?? {}),
+          id_plantilla: idGuardado,
+          nombre: plantilla?.nombre ?? cuerpo.nombre,
+          activo: typeof plantilla?.activo === 'boolean' ? plantilla.activo : activaEnviada,
+        };
+        setPlantillas((prev) =>
+          esNueva ? [...prev, fila] : prev.map((p) => (Number(p.id_plantilla) === idGuardado ? { ...p, ...fila } : p)),
+        );
+        setExito('Plantilla guardada.');
+        return idGuardado;
+      } catch (err) {
+        if (err.code === 'PLANTILLA_NOMBRE_DUPLICADO') {
+          setNombreTocado(true);
+          setErrorNombre('Ya existe una plantilla con ese nombre.');
+        } else if (err.code === 'PLANTILLA_NOT_FOUND') {
+          // Se borró en otra sesión: lo que hay en pantalla queda como plantilla nueva sin guardar.
+          setIdPlantillaActual(null);
+          cargarLista();
+        }
+        const indice = /campos\[(\d+)\]/.exec(err.message ?? '');
+        if (indice && camposEnviados[Number(indice[1])]) setSeleccionado(Number(indice[1]));
+        throw err;
+      } finally {
+        setGuardando(false);
+      }
+    }
     try {
       const plantilla = await apiFetch(`/congresos/${idCongreso}/certificacion/plantillas/${tipo}`, {
         method: 'PUT',
@@ -1021,7 +1274,7 @@ export function EditorCertificado() {
       });
       // El backend devuelve el SVG ya saneado: se muestra ese, que es el que se usará en el PDF.
       setSvgTexto(plantilla.svg_contenido);
-      setSnapshot(serializarPlantilla(plantilla.svg_contenido, dimensiones, camposEnviados, qrEnviado));
+      setSnapshot(serializarPlantilla(plantilla.svg_contenido, dimensiones, camposEnviados, qrEnviado, '', true));
       setExiste(true);
       setExito('Plantilla guardada.');
     } catch (err) {
@@ -1035,12 +1288,36 @@ export function EditorCertificado() {
     }
   }
 
+  // Mensaje de un error de guardado. El nombre duplicado se muestra en el propio campo.
+  function mensajeErrorGuardado(err) {
+    if (err.code === 'PLANTILLA_NOMBRE_DUPLICADO') return 'Ya existe una plantilla con ese nombre.';
+    if (esPersonalizado && err.code === 'PLANTILLA_NOT_FOUND') return 'Esa plantilla ya no existe.';
+    return err.message;
+  }
+
+  // Requisitos de una personalizada antes de guardar; devuelve el mensaje que impide guardar o ''.
+  function bloqueoPersonalizada() {
+    if (!nombreValido) {
+      setNombreTocado(true);
+      return `El nombre de la plantilla debe tener entre ${NOMBRE_MIN} y ${NOMBRE_MAX} caracteres.`;
+    }
+    if (!svgTexto || !viewBox) return 'Sube el diseño en SVG antes de guardar la plantilla.';
+    return '';
+  }
+
   async function handleGuardar() {
     setErrorGuardar('');
+    if (esPersonalizado) {
+      const bloqueo = bloqueoPersonalizada();
+      if (bloqueo) {
+        setErrorGuardar(bloqueo);
+        return;
+      }
+    }
     try {
       await guardarPlantilla();
     } catch (err) {
-      setErrorGuardar(err.message);
+      if (err.code !== 'PLANTILLA_NOMBRE_DUPLICADO') setErrorGuardar(mensajeErrorGuardado(err));
     }
   }
 
@@ -1052,22 +1329,36 @@ export function EditorCertificado() {
     setErrorGuardar('');
     try {
       // generar-prueba usa la plantilla GUARDADA: los cambios pendientes se guardan primero.
-      if (svgTexto && viewBox && hayCambios) {
-        try {
-          await guardarPlantilla();
-        } catch (err) {
-          if (esVigente()) setErrorPdf(`No se generó el PDF porque no se pudo guardar la plantilla: ${err.message}`);
+      let idPlantilla = idPlantillaActual;
+      if (esPersonalizado) {
+        const bloqueo = bloqueoPersonalizada();
+        if (bloqueo) {
+          setErrorPdf(`No se generó el PDF: ${bloqueo}`);
           return;
         }
       }
+      if (svgTexto && viewBox && (hayCambios || (esPersonalizado && idPlantilla === null))) {
+        try {
+          idPlantilla = await guardarPlantilla();
+        } catch (err) {
+          if (esVigente()) {
+            setErrorPdf(`No se generó el PDF porque no se pudo guardar la plantilla: ${mensajeErrorGuardado(err)}`);
+          }
+          return;
+        }
+      }
+
+      // Solo las variables del tipo activo; en una personalizada, además, el id como número.
+      const cuerpoPrueba = esPersonalizado
+        ? { tipo: PERSONALIZADO, id_plantilla: Number(idPlantilla), variables: valoresDelTipo(tipo, variablesPrueba) }
+        : { tipo, variables: valoresDelTipo(tipo, variablesPrueba) };
 
       // fetch directo (no apiFetch): la respuesta exitosa es binaria y apiFetch la parsearía como JSON.
       const res = await fetch(`${API_URL}/congresos/${idCongreso}/certificacion/generar-prueba`, {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
-        // Solo las variables del tipo activo: asistencia nunca envía claves de participación.
-        body: JSON.stringify({ tipo, variables: valoresDelTipo(tipo, variablesPrueba) }),
+        body: JSON.stringify(cuerpoPrueba),
       });
 
       if (!res.ok) {
@@ -1075,6 +1366,12 @@ export function EditorCertificado() {
         const body = await res.json().catch(() => null);
         if (!esVigente()) return;
         const code = body?.error?.code;
+        if (esPersonalizado && code === 'PLANTILLA_NOT_FOUND') {
+          setIdPlantillaActual(null);
+          cargarLista();
+          setErrorPdf('Esa plantilla ya no existe.');
+          return;
+        }
         setErrorPdf(
           code === 'PLANTILLA_NOT_FOUND'
             ? 'Guarda primero la plantilla de este tipo.'
@@ -1098,7 +1395,66 @@ export function EditorCertificado() {
     }
   }
 
+  function abrirEliminar() {
+    setErrorEliminar('');
+    setEnUso('');
+    setEliminarAbierto(true);
+  }
+
+  async function handleEliminarPersonalizada() {
+    setEliminando(true);
+    setErrorEliminar('');
+    setEnUso('');
+    try {
+      await apiFetch(
+        `/congresos/${idCongreso}/certificacion/plantillas-personalizadas/${Number(idPlantillaActual)}`,
+        { method: 'DELETE' },
+      );
+      setEliminarAbierto(false);
+      volverALista();
+      cargarLista();
+      setAvisoLista('Plantilla eliminada.');
+    } catch (err) {
+      if (err.code === 'PLANTILLA_EN_USO') {
+        setEnUso(mensajeEnUso(err));
+      } else if (err.code === 'PLANTILLA_NOT_FOUND') {
+        setEliminarAbierto(false);
+        volverALista();
+        cargarLista();
+        setAvisoLista('Esa plantilla ya no existe.');
+      } else {
+        setErrorEliminar(err.message);
+      }
+    } finally {
+      setEliminando(false);
+    }
+  }
+
+  // Alternativa a eliminar una plantilla con certificados emitidos: la marca inactiva y guarda con el
+  // mismo flujo de guardado (incluido lo que haya en pantalla).
+  async function handleDesactivar() {
+    setErrorEliminar('');
+    const bloqueo = hayTextoVacio ? 'No se puede guardar: hay un texto fijo vacío.' : bloqueoPersonalizada();
+    if (bloqueo) {
+      setErrorEliminar(bloqueo);
+      return;
+    }
+    setActiva(false);
+    try {
+      await guardarPlantilla({ activa: false });
+      setEliminarAbierto(false);
+      setEnUso('');
+      setExito('Plantilla desactivada y guardada.');
+    } catch (err) {
+      setErrorEliminar(mensajeErrorGuardado(err));
+    }
+  }
+
   async function handleEliminar() {
+    if (esPersonalizado) {
+      await handleEliminarPersonalizada();
+      return;
+    }
     setEliminando(true);
     setErrorEliminar('');
     try {
@@ -1116,6 +1472,15 @@ export function EditorCertificado() {
   }
 
   const tipoLabel = TIPOS.find((t) => t.valor === tipo)?.label;
+  // Texto para frases como "el certificado de asistencia" (sin asumir solo dos tipos).
+  const descripcionTipo = esPersonalizado ? 'certificado personalizado' : tipoLabel?.toLowerCase();
+  const nombreGuardado =
+    plantillas.find((p) => Number(p.id_plantilla) === idPlantillaActual)?.nombre ?? nombrePlantilla.trim();
+  const mensajeNombre =
+    errorNombre ||
+    (nombreTocado && !nombreValido
+      ? `El nombre debe tener entre ${NOMBRE_MIN} y ${NOMBRE_MAX} caracteres.`
+      : undefined);
   // Visor y PDF comparten proporción (la del viewBox) y ancho máximo, para compararlos lado a lado.
   const estiloLienzo = viewBox
     ? { aspectRatio: `${viewBox.ancho} / ${viewBox.alto}`, maxWidth: (ALTO_MAXIMO_VISTA * viewBox.ancho) / viewBox.alto }
@@ -1135,7 +1500,7 @@ export function EditorCertificado() {
         <Select
           label="Tipo de certificado"
           value={tipo}
-          disabled={guardando || generando}
+          disabled={bloqueado}
           onChange={(e) => handleCambiarTipo(e.target.value)}
         >
           {TIPOS.map((t) => (
@@ -1146,12 +1511,117 @@ export function EditorCertificado() {
         </Select>
       </div>
 
-      {cargando ? (
-        <PageLoader />
+      {esPersonalizado && (
+        <Card className="flex flex-col gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="font-sans text-base font-semibold text-text-primary">Plantillas personalizadas</h2>
+              <p className="text-xs text-text-muted">
+                Diseños propios del congreso, para certificados distintos de asistencia y participación.
+              </p>
+            </div>
+            <Button type="button" size="sm" disabled={bloqueado} onClick={() => protegerCambios(nuevaPlantilla)}>
+              Nueva plantilla personalizada
+            </Button>
+          </div>
+          {avisoLista && <Alert variant="info">{avisoLista}</Alert>}
+          {errorLista && <Alert variant="error">{errorLista}</Alert>}
+          {cargandoLista ? (
+            <div className="flex items-center gap-2 text-sm text-text-muted">
+              <Spinner className="size-4" />
+              Cargando plantillas…
+            </div>
+          ) : plantillas.length === 0 ? (
+            !errorLista && <p className="text-sm text-text-muted">Aún no hay plantillas personalizadas.</p>
+          ) : (
+            <ul className="flex max-h-72 flex-col divide-y divide-border overflow-y-auto rounded-lg border border-border">
+              {plantillas.map((p) => {
+                const id = Number(p.id_plantilla);
+                const actual = editorAbierto && id === idPlantillaActual;
+                return (
+                  <li key={id}>
+                    <button
+                      type="button"
+                      disabled={bloqueado}
+                      aria-current={actual ? 'true' : undefined}
+                      onClick={() => !actual && protegerCambios(() => abrirPlantilla(id))}
+                      className={clsx(
+                        'flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-2.5 text-left text-sm transition-colors disabled:cursor-not-allowed disabled:opacity-60',
+                        actual ? 'bg-accent/10 font-medium text-text-primary' : 'text-text-primary hover:bg-background',
+                      )}
+                    >
+                      <span className="truncate">{p.nombre}</span>
+                      {p.activo === true ? <Badge variant="revisado">Activa</Badge> : <Badge variant="default">Inactiva</Badge>}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </Card>
+      )}
+
+      {esPersonalizado && editorAbierto && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          disabled={bloqueado}
+          onClick={() => protegerCambios(volverALista)}
+          className="self-start"
+        >
+          ← Volver a la lista
+        </Button>
+      )}
+
+      {esPersonalizado && !editorAbierto ? null : cargando ? (
+        esPersonalizado ? (
+          <div className="flex items-center gap-2 text-sm text-text-muted">
+            <Spinner className="size-4" />
+            Cargando plantilla…
+          </div>
+        ) : (
+          <PageLoader />
+        )
       ) : errorCarga ? (
         <Alert variant="error">{errorCarga}</Alert>
       ) : (
         <Card className="flex flex-col gap-5">
+          {esPersonalizado && (
+            <div className="flex flex-wrap items-start gap-4">
+              <div className="w-96 max-w-full">
+                <Input
+                  label="Nombre de la plantilla"
+                  value={nombrePlantilla}
+                  maxLength={NOMBRE_MAX}
+                  placeholder="Ej. Comité científico"
+                  error={mensajeNombre}
+                  onChange={(e) => {
+                    setNombrePlantilla(e.target.value);
+                    setErrorNombre('');
+                    setExito('');
+                  }}
+                  onBlur={() => setNombreTocado(true)}
+                />
+                <p className="mt-1 text-xs text-text-muted">
+                  {nombrePlantilla.length}/{NOMBRE_MAX}
+                </p>
+              </div>
+              <label className="flex items-center gap-2 pt-6 text-sm text-text-primary">
+                {/* Booleano real (e.target.checked), nunca e.target.value. */}
+                <input
+                  type="checkbox"
+                  checked={activa}
+                  onChange={(e) => {
+                    setActiva(e.target.checked);
+                    setExito('');
+                  }}
+                  className="size-4 cursor-pointer accent-accent"
+                />
+                Activa
+              </label>
+            </div>
+          )}
           <div className="flex flex-col gap-1.5">
             <label htmlFor="archivo-svg" className="text-xs font-medium uppercase tracking-wide text-text-muted">
               {svgTexto ? 'Reemplazar diseño (SVG)' : 'Diseño del certificado (SVG)'}
@@ -1181,7 +1651,7 @@ export function EditorCertificado() {
                     <option value="">Selecciona una variable</option>
                     {VARIABLES_POR_TIPO[tipo].map((v) => (
                       <option key={v} value={v}>
-                        {ETIQUETA_VARIABLE[v] ?? v}
+                        {etiquetaVariable(tipo, v)}
                       </option>
                     ))}
                   </Select>
@@ -1276,7 +1746,7 @@ export function EditorCertificado() {
               <Rotulo>Visor del editor</Rotulo>
               {!svgTexto || !viewBox ? (
                 <p className="text-sm text-text-muted">
-                  Aún no hay plantilla para el {tipoLabel?.toLowerCase()}. Sube un SVG para empezar.
+                  Aún no hay plantilla para el {descripcionTipo}. Sube un SVG para empezar.
                 </p>
               ) : (
                 <>
@@ -1287,7 +1757,7 @@ export function EditorCertificado() {
                     {/* SVG de la plantilla SIEMPRE como imagen estática (data URI), nunca como markup en el DOM. */}
                     <img
                       src={svgADataUri(svgTexto)}
-                      alt={`Diseño del ${tipoLabel?.toLowerCase()}`}
+                      alt={`Diseño del ${descripcionTipo}`}
                       draggable={false}
                       className="absolute inset-0 size-full"
                     />
@@ -1524,7 +1994,7 @@ export function EditorCertificado() {
               {VARIABLES_POR_TIPO[tipo].map((variable) => (
                 <Input
                   key={variable}
-                  label={ETIQUETA_VARIABLE[variable] ?? variable}
+                  label={etiquetaVariable(tipo, variable)}
                   value={variablesPrueba[variable] ?? ''}
                   // generar-prueba siempre usa el código falso: no se edita, así visor y PDF muestran lo mismo.
                   readOnly={variable === 'codigo_verificacion'}
@@ -1570,23 +2040,30 @@ export function EditorCertificado() {
             <Button
               type="button"
               variant="destructive"
-              disabled={!existe}
-              onClick={() => {
-                setErrorEliminar('');
-                setEliminarAbierto(true);
-              }}
+              disabled={!plantillaExiste || bloqueado}
+              onClick={abrirEliminar}
             >
               Eliminar plantilla
             </Button>
             <Button
               type="button"
               loading={guardando}
-              disabled={!svgTexto || !viewBox || guardando || generando || hayTextoVacio}
+              disabled={!svgTexto || !viewBox || bloqueado || hayTextoVacio || (esPersonalizado && !nombreValido)}
               onClick={handleGuardar}
             >
               Guardar plantilla
             </Button>
           </div>
+          {esPersonalizado && !svgTexto && (
+            <p className="text-right text-xs text-text-muted">
+              Sube el diseño en SVG para poder guardar la plantilla.
+            </p>
+          )}
+          {esPersonalizado && !nombreValido && (
+            <p className="text-right text-xs text-text-muted">
+              Escribe un nombre de entre {NOMBRE_MIN} y {NOMBRE_MAX} caracteres para poder guardar.
+            </p>
+          )}
           {hayTextoVacio && (
             <p className="text-right text-xs text-error-text">
               No se puede guardar ni generar el PDF de prueba: hay un texto fijo vacío. Escríbelo o elimina el campo.
@@ -1595,19 +2072,70 @@ export function EditorCertificado() {
         </Card>
       )}
 
-      <Modal open={eliminarAbierto} onClose={() => !eliminando && setEliminarAbierto(false)} title="Eliminar plantilla">
+      <Modal
+        open={eliminarAbierto}
+        onClose={() => !eliminando && !guardando && setEliminarAbierto(false)}
+        title="Eliminar plantilla"
+      >
         <div className="flex flex-col gap-4">
-          <p className="text-sm text-text-primary">
-            ¿Eliminar la plantilla del {tipoLabel?.toLowerCase()}? Se borran el diseño y la ubicación de los campos.
-            Esta acción no se puede deshacer.
-          </p>
+          {esPersonalizado ? (
+            <p className="text-sm text-text-primary">
+              Se eliminará la plantilla «{nombreGuardado}». Esta acción no se puede deshacer.
+            </p>
+          ) : (
+            <p className="text-sm text-text-primary">
+              ¿Eliminar la plantilla del {descripcionTipo}? Se borran el diseño y la ubicación de los campos. Esta
+              acción no se puede deshacer.
+            </p>
+          )}
+          {enUso && (
+            <>
+              <Alert variant="warning">{enUso}</Alert>
+              <p className="text-xs text-text-muted">
+                Desactivar también guarda lo que tengas ahora en pantalla (nombre, diseño, campos y QR).
+              </p>
+            </>
+          )}
           {errorEliminar && <Alert variant="error">{errorEliminar}</Alert>}
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="ghost" disabled={eliminando} onClick={() => setEliminarAbierto(false)}>
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={eliminando || guardando}
+              onClick={() => setEliminarAbierto(false)}
+            >
               Cancelar
             </Button>
-            <Button type="button" variant="destructive" loading={eliminando} disabled={eliminando} onClick={handleEliminar}>
-              Eliminar
+            {enUso ? (
+              <Button type="button" loading={guardando} disabled={guardando} onClick={handleDesactivar}>
+                Desactivar
+              </Button>
+            ) : (
+              <Button type="button" variant="destructive" loading={eliminando} disabled={eliminando} onClick={handleEliminar}>
+                Eliminar
+              </Button>
+            )}
+          </div>
+        </div>
+      </Modal>
+
+      <Modal open={accionPendiente !== null} onClose={() => setAccionPendiente(null)} title="Cambios sin guardar">
+        <div className="flex flex-col gap-4">
+          <p className="text-sm text-text-primary">Hay cambios sin guardar. ¿Descartarlos?</p>
+          <div className="flex justify-end gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => {
+                const accion = accionPendiente;
+                setAccionPendiente(null);
+                accion?.();
+              }}
+            >
+              Descartar cambios
+            </Button>
+            <Button type="button" autoFocus onClick={() => setAccionPendiente(null)}>
+              Cancelar
             </Button>
           </div>
         </div>

@@ -16,7 +16,22 @@ const MENSAJE_GENERICO = 'No se pudo descargar. Revisa tu conexión e inténtalo
 
 // Cada clic pide un enlace firmado NUEVO (dura 60 s): el que venía en la lista caducaba si la
 // pantalla quedaba abierta. Sirve igual para el dueño y para el Admin; el backend autoriza.
-export function BotonDescargarCertificado({ idCongreso, idInscripcion, idCertificado, onNoEncontrado, size, className }) {
+// Con `personalizado`, la ruta es la de los certificados personalizados (no usan idInscripcion).
+function rutaDescarga({ idCongreso, idInscripcion, idCertificado, personalizado }) {
+  return personalizado === true
+    ? `/congresos/${idCongreso}/certificacion/personalizados/${idCertificado}/descarga`
+    : `/congresos/${idCongreso}/certificacion/certificados/${idInscripcion}/${idCertificado}/descarga`;
+}
+
+export function BotonDescargarCertificado({
+  idCongreso,
+  idInscripcion,
+  idCertificado,
+  personalizado = false,
+  onNoEncontrado,
+  size,
+  className,
+}) {
   const navigate = useNavigate();
   const location = useLocation();
   const [descargando, setDescargando] = useState(false);
@@ -30,9 +45,7 @@ export function BotonDescargarCertificado({ idCongreso, idInscripcion, idCertifi
     setDescargando(true);
     setError('');
     try {
-      const data = await apiFetch(
-        `/congresos/${idCongreso}/certificacion/certificados/${idInscripcion}/${idCertificado}/descarga`,
-      );
+      const data = await apiFetch(rutaDescarga({ idCongreso, idInscripcion, idCertificado, personalizado }));
       // Enlace temporal en el mismo tick de la respuesta, sin pasar por estado (es un enlace firmado
       // que no debe quedar guardado ni en consola). No window.open: tras una petición asíncrona, los
       // navegadores móviles lo bloquean como ventana emergente. El backend lo sirve como adjunto.

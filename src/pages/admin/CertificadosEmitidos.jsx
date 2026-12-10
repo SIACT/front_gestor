@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { Check, Copy, Search } from 'lucide-react';
+import { Check, Copy, Pencil, RefreshCw, Search, Trash2 } from 'lucide-react';
 import clsx from 'clsx';
 import { apiFetch } from '../../api/client';
 import { useCongreso } from '../../context/CongresoContext';
 import { ESTADO_INSCRIPCION_VARIANT, capitalizar, estadoInscripcionClaro, formatFechaHora } from '../../utils/formato';
+import { MENSAJE_FRONTEND_URL_NO_CONFIGURADA } from '../../utils/mensajesCertificacion';
+import { esRespuestaPerdida } from '../../utils/respuestaPerdida';
 import { BotonDescargarCertificado } from '../../components/BotonDescargarCertificado';
+import { Modal } from '../../components/ui/Modal';
 import { Table } from '../../components/ui/Table';
 import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
@@ -15,14 +18,15 @@ import { Alert } from '../../components/ui/Alert';
 import { Spinner } from '../../components/ui/Spinner';
 
 const LIMITE = 25;
-const TIPOS_VALIDOS = ['asistencia', 'participacion'];
+const TIPOS_VALIDOS = ['asistencia', 'participacion', 'personalizado'];
+const PERSONALIZADO = 'personalizado';
 const BOOLEANOS_VALIDOS = ['true', 'false'];
 const BUSQUEDA_MINIMA = 2;
 
-const ETIQUETA_TIPO = { asistencia: 'Asistencia', participacion: 'Participación' };
+const ETIQUETA_TIPO = { asistencia: 'Asistencia', participacion: 'Participación', personalizado: 'Personalizado' };
 // Por debajo de xl (laptops pequeñas, con el menú lateral abierto) el tipo se abrevia para evitar el
 // scroll horizontal de la tabla.
-const ETIQUETA_TIPO_CORTA = { asistencia: 'Asist.', participacion: 'Partic.' };
+const ETIQUETA_TIPO_CORTA = { asistencia: 'Asist.', participacion: 'Partic.', personalizado: 'Pers.' };
 
 // Badge aplica `capitalize` (cada palabra en mayúscula): para frases se anula y se pone en
 // mayúscula solo la primera letra.
@@ -40,11 +44,14 @@ function leerFiltros(searchParams) {
   const sinPago = searchParams.get('sin_pago');
   const paginaTexto = searchParams.get('pagina') ?? '';
   const pagina = /^\d+$/.test(paginaTexto) ? Number(paginaTexto) : 0;
+  const tipoValido = TIPOS_VALIDOS.includes(tipo) ? tipo : '';
+  // Aviso por correo y pago no aplican a los personalizados: se ignoran (y la URL canónica los quita).
+  const aplicanAvisoYPago = tipoValido !== PERSONALIZADO;
   return {
     q: q.length >= BUSQUEDA_MINIMA ? q : '',
-    tipo: TIPOS_VALIDOS.includes(tipo) ? tipo : '',
-    notificado: BOOLEANOS_VALIDOS.includes(notificado) ? notificado : '',
-    sinPago: BOOLEANOS_VALIDOS.includes(sinPago) ? sinPago : '',
+    tipo: tipoValido,
+    notificado: aplicanAvisoYPago && BOOLEANOS_VALIDOS.includes(notificado) ? notificado : '',
+    sinPago: aplicanAvisoYPago && BOOLEANOS_VALIDOS.includes(sinPago) ? sinPago : '',
     pagina: Number.isSafeInteger(pagina) && pagina >= 1 ? pagina : 1,
   };
 }
@@ -54,11 +61,29 @@ function filtrosAParams({ q, tipo, notificado, sinPago, pagina }) {
   const params = new URLSearchParams();
   if (q) params.set('q', q);
   if (tipo) params.set('tipo', tipo);
-  if (notificado) params.set('notificado', notificado);
-  if (sinPago) params.set('sin_pago', sinPago);
+  if (notificado && tipo !== PERSONALIZADO) params.set('notificado', notificado);
+  if (sinPago && tipo !== PERSONALIZADO) params.set('sin_pago', sinPago);
   if (pagina > 1) params.set('pagina', String(pagina));
   return params;
 }
+
+function tieneCaracteresRaros(texto) {
+  return [...texto].some((caracter) => caracter.codePointAt(0) > 0xff);
+}
+
+const MENSAJE_SIN_RESPUESTA_ACCION =
+  'No se recibió la respuesta del servidor. La operación puede haber continuado: revisa la lista antes de repetirla.';
+
+// Mensaje de error de editar / regenerar / eliminar un personalizado (CERTIFICADO_NOT_FOUND y 401
+// se manejan aparte).
+function mensajeErrorAccion(err) {
+  if (esRespuestaPerdida(err)) return MENSAJE_SIN_RESPUESTA_ACCION;
+  if (err.code === 'DESTINATARIO_DUPLICADO') return 'Ya existe un certificado con ese nombre en esta plantilla.';
+  if (err.code === 'FRONTEND_URL_NO_CONFIGURADA') return MENSAJE_FRONTEND_URL_NO_CONFIGURADA;
+  return err.message; // VALIDATION_ERROR y el resto: mensaje del servidor
+}
+
+const TITULO_ACCION = { editar: 'Editar nombre', regenerar: 'Regenerar certificado', eliminar: 'Eliminar certificado' };
 
 function BotonCopiarCorreo({ correo, nombre }) {
   const [estado, setEstado] = useState(null); // null | 'copiado' | 'error'
@@ -119,6 +144,16 @@ export function CertificadosEmitidos() {
   // Cada petición toma un número: una respuesta que no sea la última se descarta entera.
   const ultimaPeticion = useRef(0);
 
+  // Acciones sobre certificados personalizados. accion: { tipo: 'editar'|'regenerar'|'eliminar', cert }.
+  const [accion, setAccion] = useState(null);
+  const [nombreEditado, setNombreEditado] = useState('');
+  const [errorAccion, setErrorAccion] = useState('');
+  const [avisos, setAvisos] = useState([]); // [{ variant, texto }]
+  // Fila → acción en curso (para spinners). El ref corta el doble clic por fila al instante.
+  const [filasEnCurso, setFilasEnCurso] = useState({});
+  const filasEnCursoRef = useRef(new Set());
+
+  const tipoPersonalizado = tipo === PERSONALIZADO;
   const hayFiltros = Boolean(q || tipo || notificado || sinPago);
 
   // Única vía de escritura: parte de la URL vigente ya validada y aplica los cambios.
@@ -202,6 +237,93 @@ export function CertificadosEmitidos() {
     }
   }, [redireccion, navigate, location, setSearchParams]);
 
+  // Al elegir "Personalizado" se limpian aviso y pago en la misma escritura: una sola petición.
+  function cambiarTipo(valor) {
+    escribirFiltros({
+      tipo: valor,
+      pagina: 1,
+      ...(valor === PERSONALIZADO ? { notificado: '', sinPago: '' } : {}),
+    });
+  }
+
+  function recargar() {
+    setReintento((n) => n + 1);
+  }
+
+  function abrirAccion(tipoAccion, cert) {
+    if (filasEnCursoRef.current.has(cert.id_certificado)) return;
+    setErrorAccion('');
+    setAvisos([]);
+    setNombreEditado(cert.persona?.nombre ?? '');
+    setAccion({ tipo: tipoAccion, cert });
+  }
+
+  function cerrarAccion() {
+    if (accion && filasEnCursoRef.current.has(accion.cert.id_certificado)) return;
+    setAccion(null);
+    setErrorAccion('');
+  }
+
+  // Ejecuta editar / regenerar / eliminar con guardia por fila. Tras éxito (o NOT_FOUND) recarga la
+  // lista conservando filtros y página (incrementa el contador de reintento).
+  async function ejecutarAccion() {
+    if (!accion) return;
+    const { tipo: tipoAccion, cert } = accion;
+    const id = cert.id_certificado;
+    if (filasEnCursoRef.current.has(id)) return;
+    const nombreNuevo = nombreEditado.trim();
+    if (tipoAccion === 'editar' && (nombreNuevo === '' || nombreNuevo === (cert.persona?.nombre ?? '').trim())) return;
+
+    filasEnCursoRef.current.add(id);
+    setFilasEnCurso((prev) => ({ ...prev, [id]: tipoAccion }));
+    setErrorAccion('');
+    const ruta = `/congresos/${idCongreso}/certificacion/personalizados/${id}`;
+    try {
+      if (tipoAccion === 'eliminar') {
+        const data = await apiFetch(ruta, { method: 'DELETE' });
+        const nuevos = [{ variant: 'success', texto: 'Certificado eliminado.' }];
+        if (data?.archivo_eliminado === false) {
+          nuevos.push({
+            variant: 'warning',
+            texto:
+              'El certificado se eliminó, pero su archivo no pudo borrarse del almacenamiento. Avisa al administrador técnico.',
+          });
+        }
+        setAvisos(nuevos);
+      } else {
+        // Editar envía solo el nombre nuevo; regenerar envía {} (sin la clave nombre_destinatario).
+        const cuerpo = tipoAccion === 'editar' ? { nombre_destinatario: nombreNuevo } : {};
+        await apiFetch(ruta, { method: 'PATCH', body: JSON.stringify(cuerpo) });
+        setAvisos([
+          {
+            variant: 'success',
+            texto: tipoAccion === 'editar' ? 'Nombre actualizado y PDF regenerado.' : 'PDF regenerado.',
+          },
+        ]);
+      }
+      setAccion(null);
+      recargar();
+    } catch (err) {
+      if (err.status === 401) {
+        setAccion(null);
+        setRedireccion({ login: true });
+      } else if (err.code === 'CERTIFICADO_NOT_FOUND') {
+        setAccion(null);
+        setAvisos([{ variant: 'warning', texto: 'Ese certificado ya no existe.' }]);
+        recargar();
+      } else {
+        setErrorAccion(mensajeErrorAccion(err));
+      }
+    } finally {
+      filasEnCursoRef.current.delete(id);
+      setFilasEnCurso((prev) => {
+        const siguiente = { ...prev };
+        delete siguiente[id];
+        return siguiente;
+      });
+    }
+  }
+
   function handleLimpiarFiltros() {
     setBusquedaInput('');
     setSearchParams({}, { replace: true });
@@ -238,31 +360,55 @@ export function CertificadosEmitidos() {
             value={busquedaInput}
             onChange={(e) => setBusquedaInput(e.target.value)}
           />
-          <p className="mt-1 text-xs text-text-muted">Busca por nombre, correo, cédula o título del trabajo.</p>
+          <p className="mt-1 text-xs text-text-muted">
+            Busca por nombre, correo, cédula, título del trabajo o nombre de la plantilla.
+          </p>
         </div>
         <div className="w-full sm:w-44">
-          <Select label="Tipo" value={tipo} onChange={(e) => cambiarFiltro('tipo', e.target.value)}>
+          <Select label="Tipo" value={tipo} onChange={(e) => cambiarTipo(e.target.value)}>
             <option value="">Todos</option>
             <option value="asistencia">Asistencia</option>
             <option value="participacion">Participación</option>
+            <option value="personalizado">Personalizado</option>
           </Select>
         </div>
         <div className="w-full sm:w-44">
-          <Select label="Aviso por correo" value={notificado} onChange={(e) => cambiarFiltro('notificado', e.target.value)}>
+          <Select
+            label="Aviso por correo"
+            value={notificado}
+            disabled={tipoPersonalizado}
+            onChange={(e) => cambiarFiltro('notificado', e.target.value)}
+          >
             <option value="">Todos</option>
             <option value="true">Notificados</option>
             <option value="false">Sin notificar</option>
           </Select>
         </div>
         <div className="w-full sm:w-64">
-          <Select label="Pago" value={sinPago} onChange={(e) => cambiarFiltro('sinPago', e.target.value)}>
+          <Select
+            label="Pago"
+            value={sinPago}
+            disabled={tipoPersonalizado}
+            onChange={(e) => cambiarFiltro('sinPago', e.target.value)}
+          >
             <option value="">Todos</option>
             <option value="true">Emitidos sin pago confirmado</option>
             <option value="false">Con pago confirmado</option>
           </Select>
         </div>
+        {tipoPersonalizado && (
+          <p className="w-full text-xs text-text-muted">
+            &ldquo;Aviso por correo&rdquo; y &ldquo;Pago&rdquo;: No aplican a los certificados personalizados.
+          </p>
+        )}
         {hayFiltros && <div className="self-end">{botonLimpiar}</div>}
       </div>
+
+      {avisos.map((aviso) => (
+        <Alert key={aviso.texto} variant={aviso.variant}>
+          {aviso.texto}
+        </Alert>
+      ))}
 
       {error ? (
         error.status === 403 ? (
@@ -313,6 +459,18 @@ export function CertificadosEmitidos() {
                 </Table.Head>
                 <tbody>
                   {filas.map((c) => {
+                    if (c.tipo === PERSONALIZADO) {
+                      return (
+                        <FilaPersonalizada
+                          key={c.id_certificado}
+                          cert={c}
+                          idCongreso={idCongreso}
+                          enCurso={filasEnCurso[c.id_certificado] ?? null}
+                          onAccion={abrirAccion}
+                          onNoEncontrado={recargar}
+                        />
+                      );
+                    }
                     const nombre = `${capitalizar(c.persona.nombre)} ${capitalizar(c.persona.apellido)}`;
                     return (
                       <Table.Row key={c.id_certificado}>
@@ -426,6 +584,180 @@ export function CertificadosEmitidos() {
           )}
         </div>
       )}
+
+      <Modal open={accion !== null} onClose={cerrarAccion} title={accion ? TITULO_ACCION[accion.tipo] : ''}>
+        {accion && (
+          <ContenidoAccion
+            accion={accion}
+            nombreEditado={nombreEditado}
+            setNombreEditado={setNombreEditado}
+            error={errorAccion}
+            enCurso={filasEnCurso[accion.cert.id_certificado] ?? null}
+            onCancelar={cerrarAccion}
+            onConfirmar={ejecutarAccion}
+          />
+        )}
+      </Modal>
+    </div>
+  );
+}
+
+// Fila de un certificado personalizado. Tolera persona.correo, id_inscripcion, estado_inscripcion,
+// titulo_trabajo y notificado_en en null: no llama a helpers que asuman datos de inscripción.
+function FilaPersonalizada({ cert, idCongreso, enCurso, onAccion, onNoEncontrado }) {
+  const nombre = cert.persona?.nombre ?? '—';
+  const ocupado = enCurso !== null;
+  return (
+    <Table.Row>
+      <Table.Cell className="min-w-44 sm:min-w-56">
+        <span className="font-medium text-text-primary">{nombre}</span>
+      </Table.Cell>
+      <Table.Cell>
+        <abbr title={ETIQUETA_TIPO.personalizado} className="no-underline xl:hidden">
+          {ETIQUETA_TIPO_CORTA.personalizado}
+        </abbr>
+        <span className="hidden xl:inline">{ETIQUETA_TIPO.personalizado}</span>
+        {cert.nombre_certificado && (
+          <p className="max-w-40 truncate text-xs text-text-muted" title={cert.nombre_certificado}>
+            {cert.nombre_certificado}
+          </p>
+        )}
+      </Table.Cell>
+      <Table.Cell>
+        <div className="flex flex-col items-end gap-1.5">
+          <BotonDescargarCertificado
+            idCongreso={idCongreso}
+            idCertificado={cert.id_certificado}
+            personalizado
+            onNoEncontrado={onNoEncontrado}
+            size="sm"
+          />
+          <div className="flex flex-wrap justify-end gap-1">
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={ocupado}
+              onClick={() => onAccion('editar', cert)}
+            >
+              {enCurso === 'editar' ? <Spinner className="size-4" /> : <Pencil className="size-4" />}
+              Editar nombre
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={ocupado}
+              onClick={() => onAccion('regenerar', cert)}
+            >
+              {enCurso === 'regenerar' ? <Spinner className="size-4" /> : <RefreshCw className="size-4" />}
+              Regenerar
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={ocupado}
+              onClick={() => onAccion('eliminar', cert)}
+              className="text-error-text"
+            >
+              {enCurso === 'eliminar' ? <Spinner className="size-4" /> : <Trash2 className="size-4" />}
+              Eliminar
+            </Button>
+          </div>
+        </div>
+      </Table.Cell>
+      <Table.Cell className="text-text-muted">—</Table.Cell>
+      <Table.Cell className="text-text-muted">—</Table.Cell>
+      <Table.Cell className="min-w-36 sm:min-w-44">
+        <p>{formatFechaHora(cert.fecha_emision)}</p>
+        {cert.emitido_por != null && (
+          <p className="text-xs text-text-muted">
+            por {capitalizar(cert.emitido_por.nombre)} {capitalizar(cert.emitido_por.apellido)}
+          </p>
+        )}
+      </Table.Cell>
+      <Table.Cell className="text-text-muted">—</Table.Cell>
+    </Table.Row>
+  );
+}
+
+function ContenidoAccion({ accion, nombreEditado, setNombreEditado, error, enCurso, onCancelar, onConfirmar }) {
+  const { tipo, cert } = accion;
+  const nombreActual = cert.persona?.nombre ?? '';
+  const ocupado = enCurso !== null;
+
+  if (tipo === 'editar') {
+    const recortado = nombreEditado.trim();
+    const sinCambios = recortado === '' || recortado === nombreActual.trim();
+    return (
+      <form
+        className="flex flex-col gap-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!sinCambios) onConfirmar();
+        }}
+      >
+        <Input
+          label="Nombre del destinatario"
+          value={nombreEditado}
+          disabled={ocupado}
+          autoFocus
+          onChange={(e) => setNombreEditado(e.target.value)}
+        />
+        <p className="text-xs text-text-muted">El PDF se regenera con el nuevo nombre. El código y el QR no cambian.</p>
+        {tieneCaracteresRaros(nombreEditado) && (
+          <Alert variant="warning">
+            Algunos caracteres pueden no verse bien en el PDF (letras fuera del español, flechas, emojis).
+          </Alert>
+        )}
+        {error && <Alert variant="error">{error}</Alert>}
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button type="button" variant="ghost" disabled={ocupado} onClick={onCancelar}>
+            Cancelar
+          </Button>
+          <Button type="submit" loading={ocupado} disabled={sinCambios || ocupado}>
+            Guardar
+          </Button>
+        </div>
+      </form>
+    );
+  }
+
+  if (tipo === 'regenerar') {
+    return (
+      <div className="flex flex-col gap-4">
+        <p className="text-sm text-text-primary">
+          Se reemplazará el PDF con el diseño actual de la plantilla. El código y el QR no cambian.
+        </p>
+        {error && <Alert variant="error">{error}</Alert>}
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button type="button" variant="ghost" disabled={ocupado} onClick={onCancelar}>
+            Cancelar
+          </Button>
+          <Button type="button" loading={ocupado} disabled={ocupado} onClick={onConfirmar}>
+            Regenerar
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-4">
+      <Alert variant="error">
+        Se eliminará el certificado de {nombreActual} y su PDF. Su código de verificación dejará de funcionar para
+        siempre y el QR de cualquier copia ya entregada dirá «no encontrado». Esta acción no se puede deshacer.
+      </Alert>
+      {error && <Alert variant="error">{error}</Alert>}
+      <div className="flex flex-wrap justify-end gap-2">
+        <Button type="button" variant="primary" autoFocus disabled={ocupado} onClick={onCancelar}>
+          Cancelar
+        </Button>
+        <Button type="button" variant="destructive" loading={ocupado} disabled={ocupado} onClick={onConfirmar}>
+          Eliminar
+        </Button>
+      </div>
     </div>
   );
 }

@@ -4,14 +4,12 @@ import { apiFetch } from '../../api/client';
 import { useCongreso } from '../../context/CongresoContext';
 import { capitalizar, estadoInscripcionClaro } from '../../utils/formato';
 import { mensajeErrorEmision, motivoRegeneracion } from '../../utils/mensajesCertificacion';
+import { esRespuestaPerdida } from '../../utils/respuestaPerdida';
 import { Card } from '../../components/ui/Card';
 import { Modal } from '../../components/ui/Modal';
 import { Button } from '../../components/ui/Button';
 import { Alert } from '../../components/ui/Alert';
 import { Spinner } from '../../components/ui/Spinner';
-
-// Cortes del proxy (gateway/timeout de Cloudflare o del hosting): el backend pudo seguir procesando.
-const STATUS_SIN_RESPUESTA = [502, 503, 504, 524];
 
 // La última frase depende de lo que pedía la corrida: con correo, lo que importa es no escribir
 // dos veces; sin correo, no duplicar certificados.
@@ -35,12 +33,6 @@ function construirCuerpoLote(tipo, { notificar, regenerar, incluirSinPago }) {
   if (regenerar === true) body.regenerar = true;
   if (tipo === 'participacion' && incluirSinPago === true) body.incluir_sin_pago = true;
   return body;
-}
-
-// apiFetch: un fetch que lanza (red caída, conexión cortada) llega sin status; un corte del proxy
-// llega con status 502/503/504/524. En ambos casos no se sabe si el lote terminó.
-function esRespuestaPerdida(err) {
-  return err.status === undefined || STATUS_SIN_RESPUESTA.includes(err.status);
 }
 
 function Cifra({ valor, etiqueta, destacada }) {

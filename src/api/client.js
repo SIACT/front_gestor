@@ -22,6 +22,8 @@ export async function apiFetch(path, options = {}) {
     // Un error de red (fetch que lanza) no llega aquí y queda sin status; un corte de proxy (502/503/
     // 504/524, cuerpo HTML) llega sin code. El status permite distinguir ambos de un error del backend.
     err.status = res.status;
+    // Datos extra del error (p. ej. { certificados } en PLANTILLA_EN_USO). undefined si no vienen.
+    err.detalles = body?.error?.detalles;
     throw err;
   }
 

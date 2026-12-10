@@ -16,6 +16,11 @@ const TIPO_LABEL = {
   participacion: 'Certificado de participación',
 };
 
+// Un tipo desconocido (versión nueva del backend) muestra "Certificado" en vez de romper.
+function etiquetaTipo(tipo) {
+  return Object.hasOwn(TIPO_LABEL, tipo) ? TIPO_LABEL[tipo] : 'Certificado';
+}
+
 // Mismo formato que genera el backend al emitir (20 hexadecimales). Un código que no lo cumple no
 // puede existir: se responde "no encontrado" sin gastar una de las 30 consultas por IP cada 15 min.
 const FORMATO_CODIGO = /^[0-9a-f]{20}$/;
@@ -163,14 +168,28 @@ function Hero({ estado, codigo, setCodigo, onSubmit, onReintentar }) {
 }
 
 function DatosCertificado({ certificado }) {
+  // Personalizado: el título es el nombre del certificado (plantilla) y no hay trabajo. En los demás
+  // tipos nombre_certificado no se muestra.
+  const personalizado = certificado.tipo === 'personalizado';
   return (
     <Card className="flex flex-col gap-5">
-      <div>
-        <p className="text-xs font-medium uppercase tracking-wide text-text-muted">Nombre completo</p>
-        <p className="mt-1 font-display text-xl leading-snug text-text-primary">{certificado.nombre_completo}</p>
-      </div>
+      {personalizado ? (
+        <div>
+          <p className="font-display text-xl leading-snug text-text-primary">
+            {certificado.nombre_certificado || 'Certificado personalizado'}
+          </p>
+          <p className="mt-1 text-text-primary">
+            <span className="text-text-muted">Otorgado a</span> {certificado.nombre_completo}
+          </p>
+        </div>
+      ) : (
+        <div>
+          <p className="text-xs font-medium uppercase tracking-wide text-text-muted">Nombre completo</p>
+          <p className="mt-1 font-display text-xl leading-snug text-text-primary">{certificado.nombre_completo}</p>
+        </div>
+      )}
       <div className="grid gap-4 border-t border-border pt-4">
-        <Dato etiqueta="Tipo">{TIPO_LABEL[certificado.tipo] ?? certificado.tipo}</Dato>
+        {!personalizado && <Dato etiqueta="Tipo">{etiquetaTipo(certificado.tipo)}</Dato>}
         <Dato etiqueta="Congreso">
           {certificado.congreso?.nombre}
           {certificado.congreso?.fecha_inicio && certificado.congreso?.fecha_fin && (

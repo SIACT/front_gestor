@@ -21,6 +21,7 @@ import {
   Send,
   Settings,
   Tag,
+  UserPlus,
 } from 'lucide-react';
 import { ROLES } from '../utils/roles';
 //This file defines the navigation items for the dashboard and admin groups based on the given congress ID. It exports two functions: `navItems` and `adminGroups`, which return arrays of navigation items and admin group configurations, respectively. Each item includes properties such as the path, label, icon, and roles that can access it.
@@ -124,6 +125,11 @@ export function adminGroups(idCongreso) {
           icon: Award,
         },
         { label: 'Emisión masiva', path: `/congresos/${idCongreso}/admin/emision-masiva`, icon: Send },
+        {
+          label: 'Emisión personalizada',
+          path: `/congresos/${idCongreso}/admin/emision-personalizada`,
+          icon: UserPlus,
+        },
         {
           label: 'Certificados emitidos',
           path: `/congresos/${idCongreso}/admin/certificados-emitidos`,
